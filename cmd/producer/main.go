@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,38 +17,44 @@ import (
 	"github.com/segmentio/kafka-go"
 )
 
-func main() {
-	// Initialize structured logging with JSON handler
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	slog.SetDefault(logger)
+// EventPublisher decouples HTTP handling from Kafka so handlers can be unit-tested.
+type EventPublisher interface {
+	Publish(ctx context.Context, key string, value []byte) error
+}
 
-	writer := kafka.NewWriter(kafka.WriterConfig{
-		Brokers: []string{"localhost:9092"},
-		Topic:   "orders.created",
+type kafkaPublisher struct {
+	writer *kafka.Writer
+}
+
+func (k *kafkaPublisher) Publish(ctx context.Context, key string, value []byte) error {
+	return k.writer.WriteMessages(ctx, kafka.Message{
+		Key:   []byte(key),
+		Value: value,
 	})
-	defer writer.Close()
+}
 
-	http.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
-
+func newOrdersHandler(pub EventPublisher) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			slog.Warn("method not allowed", "method", r.Method)
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
 		var body struct {
 			UserID string  `json:"user_id"`
 			Amount float64 `json:"amount"`
 		}
 
-		err := json.NewDecoder(r.Body).Decode(&body)
-		if err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			slog.Error("invalid json request", "error", err)
 			http.Error(w, "Invalid JSON", http.StatusBadRequest)
 			return
 		}
 
-		if body.UserID == "" || body.Amount <= 0 {
+		if strings.TrimSpace(body.UserID) == "" || body.Amount <= 0 {
 			slog.Warn("invalid input data", "user_id", body.UserID, "amount", body.Amount)
 			http.Error(w, "Invalid input", http.StatusBadRequest)
 			return
@@ -57,51 +64,79 @@ func main() {
 			EventID:   uuid.New().String(),
 			UserID:    body.UserID,
 			Amount:    body.Amount,
-			CreatedAt: time.Now(),
+			CreatedAt: time.Now().UTC(),
 		}
 
 		data, err := json.Marshal(event)
 		if err != nil {
 			slog.Error("failed to serialize event", "event_id", event.EventID, "error", err)
-			http.Error(w, "Failed to serialize event", 500)
+			http.Error(w, "Failed to serialize event", http.StatusInternalServerError)
 			return
 		}
 
-		err = writer.WriteMessages(context.Background(),
-			kafka.Message{
-				Key:   []byte(event.EventID),
-				Value: data,
-			},
-		)
-
-		if err != nil {
+		if err := pub.Publish(r.Context(), event.EventID, data); err != nil {
 			slog.Error("failed to publish event to kafka", "event_id", event.EventID, "error", err)
-			http.Error(w, "Failed to publish event", 500)
+			http.Error(w, "Failed to publish event", http.StatusInternalServerError)
 			return
 		}
 
 		slog.Info("event published", "event_id", event.EventID, "user_id", event.UserID)
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
+		_ = json.NewEncoder(w).Encode(map[string]string{
 			"status":   "success",
 			"event_id": event.EventID,
 		})
+	}
+}
+
+func newMux(pub EventPublisher) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/orders", newOrdersHandler(pub))
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
+	return mux
+}
+
+func getenv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
+
+	brokers := strings.Split(getenv("KAFKA_BROKERS", "localhost:9092"), ",")
+	topic := getenv("KAFKA_TOPIC", "orders.created")
+	addr := getenv("PRODUCER_ADDR", ":8081")
+
+	writer := kafka.NewWriter(kafka.WriterConfig{
+		Brokers: brokers,
+		Topic:   topic,
+	})
+	defer writer.Close()
 
 	server := &http.Server{
-		Addr: ":8081",
+		Addr:         addr,
+		Handler:      newMux(&kafkaPublisher{writer: writer}),
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	go func() {
-		slog.Info("Producer API running", "addr", ":8081")
+		slog.Info("Producer API running", "addr", addr, "topic", topic)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("server failed", "error", err)
 			os.Exit(1)
 		}
 	}()
 
-	// Graceful shutdown
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit

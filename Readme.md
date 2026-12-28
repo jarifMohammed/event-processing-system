@@ -1,66 +1,68 @@
 # Event Processing System
 
-Kafka-based event-driven processing system built with Go and PostgreSQL. Designed as a deep dive into **System Design patterns** for high-scale, resilient architectures.
+[![CI](https://github.com/jarifMohammed/event-processing-system/actions/workflows/ci.yml/badge.svg)](https://github.com/jarifMohammed/event-processing-system/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
----
-
-## Features
-
-- **Producer API**: Publishes order events to Kafka with structured logging.
-- **Consumer Group**: Scalable event processing using Kafka Consumer Groups.
-- **Bounded Worker Pool**: Controlled concurrency using fixed-size goroutine pools.
-- **Exponential Backoff**: Resilient retry logic for database operations.
-- **Idempotent Inserts**: Ensures data integrity using unique event constraints.
-- **Structured Logging**: JSON-formatted logs for production observability.
-- **Graceful Shutdown**: Prevents data loss during system termination.
+Kafka-based event-driven processing system built with Go and PostgreSQL. Designed to demonstrate resilient **distributed systems patterns**: bounded worker pools, context-aware exponential backoff, idempotent database persistence, structured JSON logging, and graceful shutdown draining.
 
 ---
 
 ## Architecture
 
-```
-Client  
-↓  
-Producer (Go API + JSON Logging)  
-↓  
-Kafka Topic (orders.created)  
-↓  
-Consumer Group (Worker Pool + Backoff)  
-↓  
-PostgreSQL (Idempotent Storage)
+```text
+Client
+  ↓ POST /orders
+Producer API (Go net/http + slog JSON + request body limits)
+  ↓ Kafka topic: orders.created (key = event_id)
+Consumer Group (bounded channel + worker pool + WaitGroup drain)
+  ↓ Exponential backoff (1s, 2s, 4s) + ctx cancellation
+PostgreSQL (idempotent insert on UNIQUE event_id)
 ```
 
 ---
 
-## System Design Patterns Implemented
+## System Design Patterns
 
-- **Event-Driven Architecture (EDA)**: Decoupling services via Kafka to improve responsiveness and scalability.
-- **Backpressure Management**: Using bounded channels and worker pools to prevent service exhaustion.
-- **Exactly-Once Semantics (at Storage Layer)**: Implementing idempotency via Postgres unique constraints to handle "at-least-once" delivery.
-- **Resiliency**: Using Exponential Backoff (1s, 2s, 4s...) to handle transient failures gracefully.
-- **Observability**: Implementing Structured Logging (JSON) to enable centralized log analysis and monitoring.
+- **Event-Driven Architecture (EDA)**: Decouples order ingestion from downstream persistence via Kafka.
+- **Backpressure & Bounded Concurrency**: Fixed worker pool reading from a buffered channel; `close(jobs)` + `sync.WaitGroup` drains in-flight work on `SIGINT`/`SIGTERM`.
+- **Idempotent Storage (At-Least-Once → Effectively-Once)**: Checks PostgreSQL error code `23505` via `errors.As(*pgconn.PgError)` instead of brittle string matching.
+- **Resilient Retries**: Context-aware exponential backoff (`base << attempt`) with injected `SleepFunc` for deterministic unit tests.
+- **Observability**: Structured JSON logs (`log/slog`) with `event_id`, `user_id`, retry count, and backoff metadata.
 
 ---
 
 ## Tech Stack
 
-- **Language**: Go (Golang)
-- **Message Broker**: Apache Kafka
-- **Database**: PostgreSQL
+- **Language**: Go 1.25
+- **Broker**: Apache Kafka (`segmentio/kafka-go`)
+- **Database**: PostgreSQL (`jackc/pgx/v5`)
 - **Infrastructure**: Docker & Docker Compose
-- **Libraries**: `pgxpool`, `kafka-go`, `slog` (Standard Library)
+- **CI**: GitHub Actions (`gofmt`, `go vet`, `go test -race`, coverage, `go build`)
+
+---
+
+## Configuration
+
+| Variable | Default | Service |
+| --- | --- | --- |
+| `KAFKA_BROKERS` | `localhost:9092` | Producer & Consumer |
+| `KAFKA_TOPIC` | `orders.created` | Producer & Consumer |
+| `PRODUCER_ADDR` | `:8081` | Producer |
+| `KAFKA_GROUP_ID` | `order-processor-group` | Consumer |
+| `DATABASE_URL` | `postgres://postgres:pass@localhost:5433/events` | Consumer |
+| `WORKER_COUNT` | `5` | Consumer |
 
 ---
 
 ## Setup
 
-### Start Infrastructure
+### 1. Start Infrastructure
 
 ```bash
 docker compose up -d
 ```
 
-### Create Topic
+### 2. Create Kafka Topic
 
 ```bash
 docker exec -it kafka kafka-topics \
@@ -71,29 +73,53 @@ docker exec -it kafka kafka-topics \
   --replication-factor 1
 ```
 
-### Run Producer
+### 3. Create PostgreSQL Schema
 
-```bash
-go run cmd/producer/main.go
+```sql
+CREATE TABLE IF NOT EXISTS processed_events (
+  event_id   TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL,
+  amount     DOUBLE PRECISION NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 ```
 
-### Run Consumer
+### 4. Run Producer & Consumer
 
 ```bash
-go run cmd/consumer/main.go
+go run ./cmd/producer
+go run ./cmd/consumer
 ```
 
 ---
 
-## API Endpoint
+## Testing & CI
 
-```
-POST /orders
+```bash
+gofmt -l .
+go vet ./...
+go test -race -cover ./...
+go build ./...
 ```
 
-```json
-{
-  "user_id": "user1",
-  "amount": 100
-}
+---
+
+## Demo & Walkthrough
+
+> **Walkthrough Video:** _Add your 60-second Loom / YouTube walkthrough URL here once recorded._
+
+```bash
+# Health check
+curl http://localhost:8081/healthz
+
+# Publish an order event
+curl -X POST http://localhost:8081/orders \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"user-1","amount":149.99}'
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](./LICENSE).
