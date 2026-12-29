@@ -127,6 +127,47 @@ func TestOrdersHandler(t *testing.T) {
 		}
 	})
 
+	t.Run("reuses Idempotency-Key header as event_id across client retries", func(t *testing.T) {
+		t.Parallel()
+		pub := &fakePublisher{}
+		req := httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{"user_id":"user-9","amount":12}`))
+		req.Header.Set("Idempotency-Key", "req-abc-123")
+		rec := httptest.NewRecorder()
+
+		newMux(pub).ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		if pub.key != "req-abc-123" {
+			t.Fatalf("expected kafka key req-abc-123, got %q", pub.key)
+		}
+		var resp map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp["event_id"] != "req-abc-123" {
+			t.Fatalf("expected event_id req-abc-123, got %q", resp["event_id"])
+		}
+	})
+
+	t.Run("rejects overly long Idempotency-Key header", func(t *testing.T) {
+		t.Parallel()
+		pub := &fakePublisher{}
+		req := httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{"user_id":"user-9","amount":12}`))
+		req.Header.Set("Idempotency-Key", strings.Repeat("a", 129))
+		rec := httptest.NewRecorder()
+
+		newMux(pub).ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d", rec.Code)
+		}
+		if pub.calls != 0 {
+			t.Fatalf("expected no publish call, got %d", pub.calls)
+		}
+	})
+
 	t.Run("healthz returns ok", func(t *testing.T) {
 		t.Parallel()
 		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)

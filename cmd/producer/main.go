@@ -60,8 +60,17 @@ func newOrdersHandler(pub EventPublisher) http.HandlerFunc {
 			return
 		}
 
+		idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+		if len(idempotencyKey) > 128 {
+			http.Error(w, "Idempotency-Key too long", http.StatusBadRequest)
+			return
+		}
+		if idempotencyKey == "" {
+			idempotencyKey = uuid.New().String()
+		}
+
 		event := model.OrderEvent{
-			EventID:   uuid.New().String(),
+			EventID:   idempotencyKey,
 			UserID:    body.UserID,
 			Amount:    body.Amount,
 			CreatedAt: time.Now().UTC(),
